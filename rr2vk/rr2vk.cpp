@@ -1,14 +1,26 @@
 // rr2vk: the fast-mode RR2 frame (port/rr2.py, RR2._frame_fast and the torch wrappers of
 // port/rr2_kernels.cu) recorded into a Vulkan command buffer with VK_NV_cuda_kernel_launch. The launch
 // sequence, the parameter structs (port/rr2_params.h) and the launch geometry are those of the torch path,
-// so both run the same kernels on the same data.
+// so both run the same kernels on the same data. Vulkan comes from the loader the caller already uses
+// (libvulkan.so.1 / vulkan-1.dll), resolved at creation: the library links no Vulkan import library and
+// builds for Linux and (mingw-w64) Windows alike.
+#define VK_NO_PROTOTYPES
 #include "rr2vk.h"
+
+#ifdef _WIN32
+#define NOMINMAX
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <map>
@@ -38,6 +50,41 @@ float F32(double v) { return (float)v; }   // rr2.py F32: the fp32 rounding of a
 struct Ent { int dt; uint32_t count; uint64_t off; };
 
 }   // namespace
+
+// The Vulkan entry points used here, resolved from the loader by load_vulkan().
+#define RR2VK_FNS(X) X(vkAllocateCommandBuffers) X(vkAllocateMemory) X(vkBeginCommandBuffer) X(vkBindBufferMemory) \
+    X(vkCmdCopyBuffer) X(vkCmdFillBuffer) X(vkCmdPipelineBarrier) X(vkCreateBuffer) X(vkCreateCommandPool) \
+    X(vkDestroyBuffer) X(vkDestroyCommandPool) X(vkEndCommandBuffer) X(vkFreeMemory) X(vkGetBufferDeviceAddress) \
+    X(vkGetBufferMemoryRequirements) X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceMemoryProperties) \
+    X(vkGetPhysicalDeviceProperties2) X(vkMapMemory) X(vkQueueSubmit) X(vkQueueWaitIdle)
+namespace vkfn {
+#define X(n) PFN_##n n = nullptr;
+RR2VK_FNS(X)
+#undef X
+}   // namespace vkfn
+using namespace vkfn;
+
+static bool load_vulkan() {
+    static bool ok = false;
+    if (ok) return true;
+#ifdef _WIN32
+    HMODULE m = GetModuleHandleA("vulkan-1.dll");
+    if (!m) m = LoadLibraryA("vulkan-1.dll");
+    auto sym = [&](const char *n) { return m ? reinterpret_cast<void *>(GetProcAddress(m, n)) : nullptr; };
+#else
+    void *m = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_NOLOAD);
+    if (!m) m = dlopen("libvulkan.so.1", RTLD_NOW);
+    auto sym = [&](const char *n) { return m ? dlsym(m, n) : nullptr; };
+#endif
+    bool all = true;
+#define X(n) if (!(n = reinterpret_cast<PFN_##n>(sym(#n)))) { fprintf(stderr, "rr2vk: no %s in the Vulkan loader\n", #n); all = false; }
+    RR2VK_FNS(X)
+#undef X
+    return ok = all;
+}
+
+// UTF-8 path (Windows paths outside the ANSI code page included)
+static std::filesystem::path fspath(const std::string &p) { return std::filesystem::u8path(p); }
 
 struct RR2VK {
     VkPhysicalDevice pd;
@@ -360,14 +407,15 @@ static const char *KERNELS[] = {
     "_Z11post_kernel10PostParams", "_Z9ds_kernelILb0EEv8DsParams", "_Z9ds_kernelILb1EEv8DsParams",
     "_Z13pooled_kernelPKfPfii"};
 
-static std::vector<char> readfile(const char *path) {
-    std::ifstream f(path, std::ios::binary);
+static std::vector<char> readfile(const std::string &path) {
+    std::ifstream f(fspath(path), std::ios::binary);
     return std::vector<char>((std::istreambuf_iterator<char>(f)), {});
 }
 
 extern "C" RR2VK *rr2vk_create(VkPhysicalDevice pd, VkDevice dev, VkQueue queue, uint32_t family, const char *cubin,
                                const char *packpath, int W0, int H0) {
     auto fail = [](const char *m) -> RR2VK * { fprintf(stderr, "rr2vk: %s\n", m); return nullptr; };
+    if (!load_vulkan()) return fail("no Vulkan loader");
     RR2VK *r = new RR2VK;
     r->pd = pd;
     r->dev = dev;
@@ -377,9 +425,29 @@ extern "C" RR2VK *rr2vk_create(VkPhysicalDevice pd, VkDevice dev, VkQueue queue,
     LOADFN(destroyModule, vkDestroyCudaModuleNV)
 #undef LOADFN
 
-    // kernels
-    std::vector<char> code = readfile(cubin);
-    if (code.empty()) { delete r; return fail("cannot read the cubin"); }
+    // kernels: `cubin` is a cubin or PTX file, or a directory with rr2_sm<NN>.cubin and rr2.ptx. A cubin runs
+    // on its major compute capability from its minor version up; other devices get the PTX (driver JIT).
+    // RR2VK_PTX=1 forces the PTX.
+    std::string kpath = cubin;
+    std::error_code ec;
+    if (std::filesystem::is_directory(fspath(kpath), ec)) {
+        VkPhysicalDeviceCudaKernelLaunchPropertiesNV kp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUDA_KERNEL_LAUNCH_PROPERTIES_NV};
+        VkPhysicalDeviceProperties2 pp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &kp};
+        vkGetPhysicalDeviceProperties2(pd, &pp);
+        const std::string dir = kpath;
+        kpath = dir + "/rr2.ptx";
+        const char *ptx = getenv("RR2VK_PTX");
+        if (!(ptx && *ptx == '1'))
+            for (uint32_t sm : {120u, 90u, 80u, 70u})
+                if (sm / 10 == kp.computeCapabilityMajor && sm % 10 <= kp.computeCapabilityMinor) {
+                    const std::string c = dir + "/rr2_sm" + std::to_string(sm) + ".cubin";
+                    if (std::filesystem::is_regular_file(fspath(c), ec)) kpath = c;
+                    break;
+                }
+    }
+    std::vector<char> code = readfile(kpath);
+    if (code.empty()) { delete r; return fail("cannot read the kernels"); }
+    if (kpath.size() > 4 && kpath.compare(kpath.size() - 4, 4, ".ptx") == 0) code.push_back(0);   // PTX: a C string
     VkCudaModuleCreateInfoNV mci{VK_STRUCTURE_TYPE_CUDA_MODULE_CREATE_INFO_NV};
     mci.dataSize = code.size();
     mci.pData = code.data();

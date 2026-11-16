@@ -34,7 +34,7 @@ class RR2VK:
         self.lib.rr2vkh_bench.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_float]
         self.lib.rr2vkh_close.argtypes = [ctypes.c_void_p]
         self.ld = list(ld)
-        self.h = self.lib.rr2vkh_open(str(build / "rr2.cubin").encode(), str(pack).encode(), W0, H0,
+        self.h = self.lib.rr2vkh_open(str(build).encode(), str(pack).encode(), W0, H0,
                                       (ctypes.c_int * 7)(*self.ld))
         if not self.h:
             raise RuntimeError("rr2vk: initialisation failed")

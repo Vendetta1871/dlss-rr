@@ -4,6 +4,9 @@
 #
 # Usage: .venv313/bin/python rr2vk/export.py [out]   (default: local/rr2vk.pack; weights are not part of
 # the repository: the pack is built from local/rr2_logical.safetensors on the target machine.)
+#        .venv313/bin/python rr2vk/export.py --base [out]   (default: build/rr2vk/rr2vk.base): only the
+# arrays that do not come from the weights (hardware tables, launch constants); rr2vk_build_pack
+# (rr2vk_pack.cpp) adds the weight arrays to it.
 #
 # Format (little endian): "RR2VKPK1", u32 n, u32 0, n entries {char name[56], u32 dtype (0 f16, 1 f32,
 # 2 i32), u32 count, u64 offset}, then the data; offsets are relative to the end of the entry table and
@@ -23,18 +26,8 @@ import hwmath as hw  # noqa: E402
 BLOCK_ARRAYS = ("Wq", "Wk", "pos", "Wo", "bo", "W1", "b1", "W2", "b2")   # RR2.kw order
 
 
-def main():
-    out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "local/rr2vk.pack"
-    m = RR2(exact=False)
-    ents = []
-
-    def add(name, t):
-        a = t.detach().cpu().numpy() if torch.is_tensor(t) else np.asarray(t)
-        a = a.astype({np.float16: np.float16, np.float32: np.float32, np.float64: np.float32,
-                      np.int32: np.int32, np.int64: np.int32}[a.dtype.type])
-        assert len(name) < 56 and a.size, name
-        ents.append((name, a))
-
+def weights(m, add):
+    """The arrays that come from the weights, in pack order (rr2vk_build_pack writes the same ones)."""
     pres = [f"enc.stage{s}.block0." for s in range(6)] + \
            [f"dec.stage{s}.block{b}." for s in range(5) for b in range(2)]
     for pre in pres:
@@ -55,10 +48,14 @@ def main():
         add(name + ".b", np.array(bk, np.float32))
     for pre in [f"enc.stage{s}." for s in range(6)] + [f"dec.stage{s}." for s in range(5)]:
         add(pre + "scale", np.array([H16(float(m.Wt[pre + "scale"][0]))], np.float32))
-    for n in ("TANH16", "EX216", "TANHRHO"):
-        add("tab." + n, hw.hwtable(n, m.dev).float())
     add("noise", m.noise)
     add("lut", m.lut)
+
+
+def base_arrays(add):
+    """The arrays that do not come from the weights: hardware tables and launch constants."""
+    for n in ("TANH16", "EX216", "TANHRHO"):
+        add("tab." + n, hw.hwtable(n, "cpu").float())
     # launch constants: ENC rows a1, a2, sx, sy; DEC rows hs, a1, a2, b1, b2; DEC_SHIFT; the post gain; the
     # downsample filter (all fp16 values except the gain)
     add("const.enc", np.array([[H16(ENC[s][0]), H16(ENC[s][1]), *ENC[s][2]] for s in range(6)], np.float32))
@@ -67,6 +64,24 @@ def main():
     add("const.dec_shift", np.array(DEC_SHIFT, np.float32))
     add("const.post_gain", np.array([POST_GAIN], np.float32))
     add("const.ds_w", np.array([H16(w) for w in _W_ODD], np.float32))
+
+
+def main():
+    base = "--base" in sys.argv
+    args = [a for a in sys.argv[1:] if a != "--base"]
+    out = Path(args[0]) if args else ROOT / ("build/rr2vk/rr2vk.base" if base else "local/rr2vk.pack")
+    ents = []
+
+    def add(name, t):
+        a = t.detach().cpu().numpy() if torch.is_tensor(t) else np.asarray(t)
+        a = a.astype({np.float16: np.float16, np.float32: np.float32, np.float64: np.float32,
+                      np.int32: np.int32, np.int64: np.int32}[a.dtype.type])
+        assert len(name) < 56 and a.size, name
+        ents.append((name, a))
+
+    if not base:
+        weights(RR2(exact=False), add)
+    base_arrays(add)
 
     table, data = [], bytearray()
     for name, a in ents:

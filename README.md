@@ -15,10 +15,11 @@ Three implementations of the same network:
 - **`RR2(exact=False)`** — fused CUDA kernels (`port/rr2_kernels.cu`) for the
   Volta tensor cores (`mma.m8n8k4`): one kernel per transformer block with the
   attention in registers, 23 launches per frame, no host synchronisation.
-- **`rr2vk/`** — native Vulkan runtime: the same kernels as a cubin, launched
-  through `VK_NV_cuda_kernel_launch` on Vulkan buffers and recorded into the
-  renderer's own command buffer (no CUDA context, no interop). Bit-identical to
-  the torch fast mode.
+- **`rr2vk/`** — native Vulkan runtime for Linux and Windows: the same kernels
+  (cubins for compute capability 7.x / 8.x / 9.x / 12.x, PTX for the others),
+  launched through `VK_NV_cuda_kernel_launch` on Vulkan buffers and recorded into
+  the renderer's own command buffer (no CUDA context, no interop, no Vulkan
+  import library). Bit-identical to the torch fast mode.
 
 Fast mode on a Tesla V100: 4.5 ms at 960x540, 6.7 ms at 1280x720, 13.8 ms at
 1920x1080. Any input size works (padded to multiples of 32 and cropped).
@@ -29,6 +30,12 @@ Trained weights are **not** part of this repository. `RR2` loads
 `local/rr2_logical.safetensors` and `local/rr2_tables.npz`; `rr2vk/export.py`
 turns them into the runtime's weight pack (`local/rr2vk.pack`, format in the
 script header).
+
+The runtime can also build the pack itself, without Python or a GPU:
+`rr2vk_build_pack(src, base, out)` (`rr2vk/rr2vk_pack.cpp`) reads the weights
+from a pinned source library (byte ranges and hashes in `rr2vk/rr2vk_src.h`)
+and adds the tables and constants of `rr2vk.base` (`rr2vk/export.py --base`).
+Its output is byte-identical to `export.py`. Vesu calls it on first use.
 
 The exact mode additionally needs the hardware approximation tables
 `local/hwtab_sm70.npz` and `local/hwtab_sm80.npz` (MUFU EX2/LG2/RCP/SQRT/TANH
@@ -42,7 +49,9 @@ python port/bench_synth.py                 # synthetic scene: PSNR / SSIM / flic
 python port/verify_ref.py --fast           # recorded sequence vs reference output
 
 # Vulkan runtime
-make -C rr2vk                              # build/rr2vk: rr2.cubin, librr2vk.so, librr2vk_host.so
+make -C rr2vk                              # build/rr2vk: rr2_sm{70,80,90,120}.cubin, rr2.ptx,
+                                           #   librr2vk.so, librr2vk_host.so
+make -C rr2vk dist                         # + rr2vk.dll (mingw-w64) and rr2vk.base
 python rr2vk/export.py                     # weight pack
 python rr2vk/verify.py                     # rr2vk vs torch fast mode + timing
 ```
