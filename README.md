@@ -1,9 +1,13 @@
 # rr2
 
+> **Archived.** This project is no longer developed: it turned out to be a dead
+> end for Vesu. The code is published as is under the GPL-3.0 for anyone who
+> wants to continue it; issues and pull requests are not handled.
+
 A real-time neural denoiser for path-traced rendering: a Swin-transformer UNet
 over the noisy frame and its guide buffers (depth, motion vectors, normals,
 roughness, diffuse / specular albedo), with temporal accumulation at 1.5x the
-render resolution. It is the denoiser of
+render resolution. It was written as the denoiser of
 [Vesu](https://github.com/Vendetta1871/vulkanmod-legacy), a Vulkan renderer for
 Minecraft 1.12.2.
 
@@ -68,3 +72,9 @@ supports). The C API is in `rr2vk/rr2vk.h`.
 - `port/hwmath.py` — bit-exact fp16 / fp32 GPU arithmetic in PyTorch
 - `port/rr2_kernels.cu`, `port/rr2_params.h` — fused CUDA kernels
 - `rr2vk/` — Vulkan runtime, weight-pack export, verification
+
+## License
+
+The code is licensed under the GNU General Public License v3.0 (`LICENSE`).
+NVIDIA's weights, tables and binaries are not part of the repository and are
+not covered by it; they stay under NVIDIA's own license.
